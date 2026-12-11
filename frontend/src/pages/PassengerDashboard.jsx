@@ -91,8 +91,12 @@ export default function PassengerDashboard() {
   useEffect(() => {
     const initTripFromState = async () => {
       if (!location.state) return;
-      const { pickupAddress: pAddr, dropAddress: dAddr, pickupLoc: pLoc, dropLoc: dLoc, vehicleType } = location.state;
+      const { pickupAddress: pAddr, dropAddress: dAddr, pickupLoc: pLoc, dropLoc: dLoc, vehicleType, lockReturn } = location.state;
       if (vehicleType) setSelectedVehicle(vehicleType);
+      // "Return Lock" card on the landing page: open the return-lock option straight away
+      if (lockReturn && pAddr && dAddr) {
+        handleToggleReturnLock(true, { pickupAddress: pAddr, dropAddress: dAddr });
+      }
 
       let finalPLoc = pLoc;
       let finalDLoc = dLoc;
@@ -166,7 +170,7 @@ export default function PassengerDashboard() {
 
     // Join user room on mount if authenticated
     if (user && user.id) {
-      socket.emit('auth:join', { userId: user.id, role: 'passenger', name: user.name });
+      socket.emit('auth:join', { userId: user.id, role: 'passenger', name: user.name, token });
     }
 
     // 1. Listen for real-time ride status transitions
@@ -390,7 +394,11 @@ export default function PassengerDashboard() {
     }
   };
 
-  const handleToggleReturnLock = async (enabled) => {
+  // opts lets callers pass values that were just set and are not yet in state
+  const handleToggleReturnLock = async (enabled, opts = {}) => {
+    const timeWindow = opts.timeWindow || returnTimeWindow;
+    const outwardPickup = opts.pickupAddress || pickupAddress;
+    const outwardDrop = opts.dropAddress || dropAddress;
     setLockReturnTrip(enabled);
     if (!enabled) {
       setReturnDriverMatch(null);
@@ -406,9 +414,9 @@ export default function PassengerDashboard() {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          returnPickupAddress: dropAddress,
-          returnDropAddress: pickupAddress,
-          targetTime: returnTimeWindow
+          returnPickupAddress: outwardDrop,
+          returnDropAddress: outwardPickup,
+          targetTime: timeWindow
         })
       });
       const data = await res.json();
@@ -1046,7 +1054,7 @@ export default function PassengerDashboard() {
                         value={returnTimeWindow}
                         onChange={(e) => {
                           setReturnTimeWindow(e.target.value);
-                          handleToggleReturnLock(true);
+                          handleToggleReturnLock(true, { timeWindow: e.target.value });
                         }}
                         style={{ width: '100%', padding: '8px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.1)', color: '#fff', borderRadius: '8px', marginBottom: '8px', fontSize: '0.85rem' }}
                       >

@@ -114,7 +114,8 @@ export default function App() {
       socket.emit('auth:join', {
         userId: authUser.id || authUser._id,
         role: authUser.role,
-        name: authUser.name
+        name: authUser.name,
+        token: authToken
       });
     });
 

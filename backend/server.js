@@ -13,9 +13,17 @@ const app = express();
 const server = http.createServer(app);
 
 // Configure Socket.io with CORS
+// Allowed origins: comma-separated list in CORS_ORIGIN (e.g. the Vercel URL).
+// When it is not set (local development), all origins are allowed as before.
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+const corsOrigin = allowedOrigins.length > 0 ? allowedOrigins : '*';
+
 const io = new Server(server, {
   cors: {
-    origin: '*', // Allow all origins for development/testing
+    origin: corsOrigin,
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],
     credentials: true
   }
@@ -25,8 +33,15 @@ const io = new Server(server, {
 app.set('io', io);
 
 // Middlewares
-app.use(cors());
-app.use(express.json());
+app.use(cors({ origin: corsOrigin }));
+// Keep the raw request body so the Razorpay webhook can verify its signature
+app.use(express.json({
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  }
+}));
+// Never send password hashes in any JSON response
+app.set('json replacer', (key, value) => (key === 'passwordHash' ? undefined : value));
 
 // Routes
 app.use('/api/auth', authRoutes);

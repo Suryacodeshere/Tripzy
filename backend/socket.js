@@ -1,4 +1,6 @@
 import { dbService } from './dbService.js';
+import { verifyToken } from './routes/auth.js';
+import { withoutPin, sanitizeRide, idOf, isRidePassenger, isRideDriver } from './rideView.js';
 
 let ioInstance = null;
 
@@ -9,42 +11,65 @@ export function initSocket(io) {
   ioInstance = io;
 
   io.on('connection', (socket) => {
-    // 1. Join user-specific room upon authentication
+    // 1. Join user-specific room upon authentication.
+    // The user id and role are taken from the JWT, not from the client payload.
     socket.on('auth:join', (data) => {
-      if (data && data.userId) {
-        socket.userId = data.userId;
-        socket.role = data.role;
-        activeConnections.set(data.userId, socket.id);
-        socket.join(`user_${data.userId}`);
-        
-        console.log(`🔌 User connected: ${data.name} (${data.role}) - Socket: ${socket.id}`);
-        
-        // If driver, join the active drivers pool room
-        if (data.role === 'driver') {
-          socket.join('drivers_pool');
-        }
+      const token = data && data.token;
+      if (!token) {
+        socket.emit('auth:error', { message: 'Socket authentication requires a token.' });
+        return;
+      }
+
+      let decoded;
+      try {
+        decoded = verifyToken(token);
+      } catch (err) {
+        socket.emit('auth:error', { message: 'Invalid or expired token.' });
+        return;
+      }
+
+      socket.userId = decoded.userId.toString();
+      socket.role = decoded.role;
+      activeConnections.set(socket.userId, socket.id);
+      socket.join(`user_${socket.userId}`);
+
+      console.log(`🔌 User connected: ${decoded.name} (${decoded.role}) - Socket: ${socket.id}`);
+
+      // If driver, join the active drivers pool room
+      if (decoded.role === 'driver') {
+        socket.join('drivers_pool');
       }
     });
 
-    // 2. Join a specific ride room to share tracking updates
-    socket.on('ride:join', (data) => {
-      if (data && data.rideId) {
+    // 2. Join a specific ride room to share tracking updates (participants only)
+    socket.on('ride:join', async (data) => {
+      if (!socket.userId || !data || !data.rideId) return;
+      try {
+        const ride = await dbService.getRideById(data.rideId);
+        if (!ride) return;
+        if (!isRidePassenger(ride, socket.userId) && !isRideDriver(ride, socket.userId)) return;
         socket.join(`ride_${data.rideId}`);
         console.log(`🚗 Socket ${socket.id} joined ride room: ride_${data.rideId}`);
+      } catch (err) {
+        console.error('Socket ride:join error:', err.message);
       }
     });
 
-    // 3. Driver transmits GPS position updates
+    // 3. Driver transmits GPS position updates (authenticated drivers only)
     socket.on('location:update', async (data) => {
-      const { lat, lng, rideId, userId } = data;
-      const driverUserId = userId || socket.userId;
+      if (!socket.userId || socket.role !== 'driver' || !data) return;
+      const { lat, lng, rideId } = data;
+      const driverUserId = socket.userId;
 
-      if (!driverUserId || lat === undefined || lng === undefined) return;
+      if (lat === undefined || lng === undefined) return;
 
       const coordinates = [lng, lat]; // GeoJSON format: [longitude, latitude]
 
       try {
         if (rideId) {
+          // Only relay positions for a ride room this driver has joined
+          if (!socket.rooms.has(`ride_${rideId}`)) return;
+
           // Driver is on active trip: relay location in real-time to passenger
           io.to(`ride_${rideId}`).emit('location:update', {
             lat,
@@ -98,11 +123,11 @@ export function initSocket(io) {
 
 // Utility functions to emit messages from HTTP controllers
 export const socketEmitter = {
-  // Notify specific driver of a new ride request
+  // Notify specific driver of a new ride request (the start PIN is never sent to drivers)
   notifyDriverOfRideRequest(driverUserId, rideData) {
     if (ioInstance) {
       console.log(`📡 Sending ride request to driver user_${driverUserId}`);
-      ioInstance.to(`user_${driverUserId}`).emit('ride:request', rideData);
+      ioInstance.to(`user_${driverUserId}`).emit('ride:request', withoutPin(rideData));
     }
   },
 
@@ -110,24 +135,29 @@ export const socketEmitter = {
   notifyAllDrivers(rideData) {
     if (ioInstance) {
       console.log('📡 Broadcasting ride request to drivers_pool room');
-      ioInstance.to('drivers_pool').emit('ride:request', rideData);
+      ioInstance.to('drivers_pool').emit('ride:request', withoutPin(rideData));
     }
   },
 
-  // Notify all participants in a ride room of a status change (accepted, arrived, started, completed)
+  // Notify all participants in a ride room of a status change (accepted, arrived, started, completed).
+  // Only the passenger's personal room receives the start PIN.
   emitRideStatusUpdate(rideId, status, rideData) {
     if (ioInstance) {
       console.log(`🚗 Broadcasting ride:${status} for ride_${rideId}`);
-      ioInstance.to(`ride_${rideId}`).emit('ride:status_changed', { status, ride: rideData });
-      
-      // Also broadcast generally to Passenger / Driver individual rooms as a fallback
-      if (rideData.passengerId) {
-        const passengerId = rideData.passengerId._id || rideData.passengerId;
-        ioInstance.to(`user_${passengerId}`).emit('ride:status_changed', { status, ride: rideData });
+      const passengerId = rideData.passengerId ? idOf(rideData.passengerId) : null;
+      const driverId = rideData.driverId ? idOf(rideData.driverId) : null;
+      const publicRide = withoutPin(rideData);
+
+      let rideRoom = ioInstance.to(`ride_${rideId}`);
+      if (passengerId) rideRoom = rideRoom.except(`user_${passengerId}`);
+      rideRoom.emit('ride:status_changed', { status, ride: publicRide });
+
+      // Also send to the participants' personal rooms as a fallback
+      if (passengerId) {
+        ioInstance.to(`user_${passengerId}`).emit('ride:status_changed', { status, ride: sanitizeRide(rideData) });
       }
-      if (rideData.driverId) {
-        const driverId = rideData.driverId._id || rideData.driverId;
-        ioInstance.to(`user_${driverId}`).emit('ride:status_changed', { status, ride: rideData });
+      if (driverId) {
+        ioInstance.to(`user_${driverId}`).except(`ride_${rideId}`).emit('ride:status_changed', { status, ride: publicRide });
       }
     }
   }

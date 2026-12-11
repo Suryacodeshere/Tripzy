@@ -281,7 +281,10 @@ export default function LandingPage() {
 
     setLoadingGeocode(false);
 
-    const vehicleTypeToPass = overrideService || (selectedService === 'cab' ? 'sedan' : selectedService);
+    const requestedService = overrideService || selectedService;
+    // "return" is not a vehicle: it books a sedan with the return-lock option switched on
+    const lockReturn = requestedService === 'return';
+    const vehicleTypeToPass = requestedService === 'cab' || lockReturn ? 'sedan' : requestedService;
 
     navigate('/passenger', {
       state: {
@@ -289,7 +292,8 @@ export default function LandingPage() {
         dropAddress: finalDrop,
         pickupLoc: finalPickupLoc,
         dropLoc: finalDropLoc,
-        vehicleType: vehicleTypeToPass
+        vehicleType: vehicleTypeToPass,
+        lockReturn
       }
     });
   };

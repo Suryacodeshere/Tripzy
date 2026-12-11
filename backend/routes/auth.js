@@ -1,10 +1,48 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import crypto from 'crypto';
 import { dbService } from '../dbService.js';
 
 const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'tripzy_super_secret_jwt_key_12345';
+
+// No hard-coded fallback secret: if JWT_SECRET is missing (local demo), use a random
+// secret for this process only. Tokens then stop working after a restart.
+const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.JWT_SECRET) {
+  console.warn('⚠️ JWT_SECRET is not set. Using a temporary random secret; sessions end when the server restarts.');
+}
+
+// Verify a token and return its payload (used by the Socket.IO handshake as well)
+export function verifyToken(token) {
+  return jwt.verify(token, JWT_SECRET);
+}
+
+// Simple in-memory limiter for failed logins (per IP + e-mail, per 15 minutes)
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+const failedLogins = new Map();
+function loginKey(req) {
+  return `${req.ip}|${(req.body && req.body.email ? String(req.body.email) : '').toLowerCase()}`;
+}
+function isLoginBlocked(req) {
+  const entry = failedLogins.get(loginKey(req));
+  if (!entry) return false;
+  if (Date.now() - entry.start > LOGIN_WINDOW_MS) {
+    failedLogins.delete(loginKey(req));
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_FAILURES;
+}
+function recordLoginFailure(req) {
+  const key = loginKey(req);
+  const entry = failedLogins.get(key);
+  if (!entry || Date.now() - entry.start > LOGIN_WINDOW_MS) {
+    failedLogins.set(key, { start: Date.now(), count: 1 });
+  } else {
+    entry.count += 1;
+  }
+}
 
 // Authentication Middleware
 export function authenticateToken(req, res, next) {
@@ -26,7 +64,7 @@ export function authenticateToken(req, res, next) {
 
 // POST /api/auth/register
 router.post('/register', async (req, res) => {
-  const { name, email, phone, password, role, vehicleName, vehicleNumber, vehicleType } = req.body;
+  const { name, email, phone, password, role, vehicleName, vehicleNumber, vehicleType, adminCode } = req.body;
 
   if (!name || !email || !phone || !password || !role) {
     return res.status(400).json({ message: 'Please provide all required fields.' });
@@ -34,6 +72,15 @@ router.post('/register', async (req, res) => {
 
   if (!['passenger', 'driver', 'admin'].includes(role)) {
     return res.status(400).json({ message: 'Invalid role specified.' });
+  }
+
+  // Administrator accounts cannot be self-registered. They need the ADMIN_SIGNUP_CODE
+  // configured on the server (no code configured means no public admin sign-up).
+  if (role === 'admin') {
+    const signupCode = process.env.ADMIN_SIGNUP_CODE;
+    if (!signupCode || adminCode !== signupCode) {
+      return res.status(403).json({ message: 'Administrator accounts cannot be created through public registration.' });
+    }
   }
 
   if (role === 'driver' && (!vehicleName || !vehicleNumber)) {
@@ -108,14 +155,20 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ message: 'Please provide email and password.' });
   }
 
+  if (isLoginBlocked(req)) {
+    return res.status(429).json({ message: 'Too many failed login attempts. Please try again in 15 minutes.' });
+  }
+
   try {
     const user = await dbService.findUserByEmail(email);
     if (!user) {
+      recordLoginFailure(req);
       return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
+      recordLoginFailure(req);
       return res.status(401).json({ message: 'Invalid email or password.' });
     }
 

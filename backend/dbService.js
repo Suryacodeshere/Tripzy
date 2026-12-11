@@ -18,6 +18,15 @@ export function calculateDistanceKm(coords1, coords2) {
   return R * c;
 }
 
+// Return-lock zone matching: a commitment's source zone matches an address when either
+// text contains the other, or any word longer than three letters of the zone appears in it.
+export function zoneMatches(zone, address) {
+  if (!zone || !address) return false;
+  const s1 = zone.toString().toLowerCase();
+  const s2 = address.toString().toLowerCase();
+  return s1.includes(s2) || s2.includes(s1) || s1.split(' ').some(w => w.length > 3 && s2.includes(w));
+}
+
 // In-Memory Database for Demo Mode
 const memoryDb = {
   users: [],
@@ -184,11 +193,8 @@ export const dbService = {
       return memoryDb.driverProfiles.filter(p => {
         if (!p.backhaulCommitment || !p.backhaulCommitment.isActive) return false;
         if (sourceZone && p.backhaulCommitment.sourceZone) {
-          const s1 = p.backhaulCommitment.sourceZone.toLowerCase();
-          const s2 = sourceZone.toLowerCase();
           // Flexible match on city/landmark substring
-          const match = s1.includes(s2) || s2.includes(s1) || s1.split(' ').some(w => w.length > 3 && s2.includes(w));
-          if (!match) return false;
+          if (!zoneMatches(p.backhaulCommitment.sourceZone, sourceZone)) return false;
         }
         return true;
       }).map(p => {
@@ -198,7 +204,14 @@ export const dbService = {
     }
 
     const filter = { 'backhaulCommitment.isActive': true };
-    return await DriverProfile.find(filter).populate('userId');
+    const profiles = await DriverProfile.find(filter).populate('userId');
+    // Apply the same source-zone matching as demo mode
+    return profiles.filter(p => {
+      if (sourceZone && p.backhaulCommitment && p.backhaulCommitment.sourceZone) {
+        return zoneMatches(p.backhaulCommitment.sourceZone, sourceZone);
+      }
+      return true;
+    });
   },
 
   // RIDE OPERATIONS
@@ -259,13 +272,41 @@ export const dbService = {
       
       const passenger = memoryDb.users.find(u => u._id.toString() === updated.passengerId.toString());
       const driver = updated.driverId ? memoryDb.users.find(u => u._id.toString() === updated.driverId.toString()) : null;
-      return { ...updated, passengerId: passenger, driverId: driver };
+      const driverProfile = updated.driverId
+        ? memoryDb.driverProfiles.find(p => p.userId.toString() === updated.driverId.toString()) || null
+        : null;
+      return { ...updated, passengerId: passenger, driverId: driver, driverProfile };
     }
-    return await Ride.findByIdAndUpdate(
+    const ride = await Ride.findByIdAndUpdate(
       id,
       { $set: updateData },
       { new: true }
     ).populate('passengerId').populate('driverId');
+    if (ride && ride.driverId) {
+      const driverProfile = await DriverProfile.findOne({ userId: ride.driverId._id });
+      return { ...ride.toObject(), driverProfile };
+    }
+    return ride;
+  },
+
+  // Atomically assign a driver to a ride that is still "requested".
+  // Returns null if another driver accepted it first (or it was cancelled).
+  async acceptRide(id, driverUserId) {
+    if (isDemoMode) {
+      const current = memoryDb.rides.find(r => r._id.toString() === id.toString());
+      if (!current || current.status !== 'requested') return null;
+      // Node runs this synchronously, so no other request can interleave here
+      current.status = 'accepted';
+      current.driverId = driverUserId;
+      return await this.updateRide(id, {});
+    }
+    const ride = await Ride.findOneAndUpdate(
+      { _id: id, status: 'requested' },
+      { $set: { driverId: driverUserId, status: 'accepted' } },
+      { new: true }
+    );
+    if (!ride) return null;
+    return await this.getRideById(id);
   },
 
   async getRidesByUserId(userId, role) {

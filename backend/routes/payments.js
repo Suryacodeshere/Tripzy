@@ -4,13 +4,36 @@ import Razorpay from 'razorpay';
 import { dbService } from '../dbService.js';
 import { authenticateToken } from './auth.js';
 import { socketEmitter } from '../socket.js';
+import { isRidePassenger, rideForViewer } from '../rideView.js';
 
 
 const router = express.Router();
 
 const KEY_ID = process.env.RAZORPAY_KEY_ID;
 const KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
-const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || 'tripzy_webhook_secret_123';
+// No fallback: webhooks are rejected unless a webhook secret is configured
+const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
+
+// Only the ride's passenger can pay, and only once the trip is completed
+function checkPayable(ride, req, res) {
+  if (!ride) {
+    res.status(404).json({ message: 'Ride not found.' });
+    return false;
+  }
+  if (!isRidePassenger(ride, req.user.userId)) {
+    res.status(403).json({ message: 'Only the passenger of this ride can pay for it.' });
+    return false;
+  }
+  if (ride.status === 'paid') {
+    res.status(400).json({ message: 'This ride has already been paid.' });
+    return false;
+  }
+  if (ride.status !== 'completed') {
+    res.status(400).json({ message: 'Payment is possible only after the trip is completed.' });
+    return false;
+  }
+  return true;
+}
 
 let razorpayInstance = null;
 
@@ -32,9 +55,7 @@ if (KEY_ID && KEY_SECRET) {
 router.post('/:id/create-order', authenticateToken, async (req, res) => {
   try {
     const ride = await dbService.getRideById(req.params.id);
-    if (!ride) {
-      return res.status(404).json({ message: 'Ride not found.' });
-    }
+    if (!checkPayable(ride, req, res)) return;
 
     const amountInPaise = Math.round(ride.fare * 100);
 
@@ -88,11 +109,10 @@ router.post('/:id/verify-payment', authenticateToken, async (req, res) => {
 
   try {
     const ride = await dbService.getRideById(req.params.id);
-    if (!ride) {
-      return res.status(404).json({ message: 'Ride not found.' });
-    }
+    if (!checkPayable(ride, req, res)) return;
 
-    if (isMockPayment || !razorpayInstance) {
+    // Simulated payments are accepted only when no Razorpay keys are configured
+    if (!razorpayInstance) {
       // Complete mock payment directly
       const updatedRide = await dbService.updateRide(ride._id, {
         status: 'paid',
@@ -105,12 +125,21 @@ router.post('/:id/verify-payment', authenticateToken, async (req, res) => {
 
       return res.json({
         message: 'Mock payment verified successfully.',
-        ride: updatedRide
+        ride: rideForViewer(updatedRide, req.user.userId)
       });
+    }
+
+    if (isMockPayment) {
+      return res.status(400).json({ message: 'Simulated payments are disabled because Razorpay is configured.' });
     }
 
     if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
       return res.status(400).json({ message: 'Payment verification parameters are missing.' });
+    }
+
+    // The order must be the one created for this ride
+    if (ride.razorpayOrderId && razorpay_order_id !== ride.razorpayOrderId) {
+      return res.status(400).json({ message: 'Payment order does not belong to this ride.' });
     }
 
     // Verify signature
@@ -136,7 +165,7 @@ router.post('/:id/verify-payment', authenticateToken, async (req, res) => {
 
     res.json({
       message: 'Payment verified successfully.',
-      ride: updatedRide
+      ride: rideForViewer(updatedRide, req.user.userId)
     });
   } catch (error) {
     console.error('Verify payment error:', error);
@@ -145,23 +174,24 @@ router.post('/:id/verify-payment', authenticateToken, async (req, res) => {
 });
 
 // POST /api/webhooks/razorpay (Razorpay Webhook verification)
-router.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+// express.json() in server.js keeps the exact bytes in req.rawBody, which the signature needs.
+router.post('/webhook', async (req, res) => {
   const signature = req.headers['x-razorpay-signature'];
-  if (!signature || !KEY_SECRET) {
-    return res.status(400).send('Webhook verification ignored (keys missing or signature absent).');
+  if (!signature || !WEBHOOK_SECRET || !req.rawBody) {
+    return res.status(400).send('Webhook verification ignored (secret missing or signature absent).');
   }
 
   try {
     const expectedSignature = crypto
       .createHmac('sha256', WEBHOOK_SECRET)
-      .update(req.body)
+      .update(req.rawBody)
       .digest('hex');
 
     if (signature !== expectedSignature) {
       return res.status(400).send('Invalid signature');
     }
 
-    const payload = JSON.parse(req.body.toString());
+    const payload = JSON.parse(req.rawBody.toString());
     
     // Check event
     if (payload.event === 'payment.captured') {

@@ -2,10 +2,29 @@ import { io } from './frontend/node_modules/socket.io-client/build/esm/index.js'
 
 const BACKEND_URL = 'http://localhost:5000';
 
+let failures = 0;
 const log = (step, msg, success = true) => {
   const icon = success ? '✅' : '❌';
+  if (!success) failures++;
   console.log(`[${step}] ${icon} ${msg}`);
 };
+
+// Resolve with the first matching socket event, or null after a timeout
+function waitForEvent(socket, event, predicate = () => true, ms = 5000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      socket.off(event, handler);
+      resolve(null);
+    }, ms);
+    function handler(data) {
+      if (!predicate(data)) return;
+      clearTimeout(timer);
+      socket.off(event, handler);
+      resolve(data);
+    }
+    socket.on(event, handler);
+  });
+}
 
 async function postJson(endpoint, data, token = null) {
   const headers = { 'Content-Type': 'application/json' };
@@ -119,21 +138,32 @@ async function runEndToEndTest() {
     let connected = 0;
     passSocket.on('connect', () => {
       log('SOCKET', `Passenger WebSocket Connected (id: ${passSocket.id})`);
-      passSocket.emit('join:user', passengerUser.id || passengerUser._id);
+      // Same handshake as the web app: auth:join with the JWT
+      passSocket.emit('auth:join', { userId: passengerUser.id, role: 'passenger', name: passengerUser.name, token: passengerToken });
       connected++;
       if (connected === 2) resolve();
     });
 
     driverSocket.on('connect', () => {
       log('SOCKET', `Driver WebSocket Connected (id: ${driverSocket.id})`);
-      driverSocket.emit('driver:available', {
-        driverId: driverUser.id || driverUser._id,
-        currentLoc: { type: 'Point', coordinates: [77.5946, 12.9716] }
-      });
+      driverSocket.emit('auth:join', { userId: driverUser.id, role: 'driver', name: driverUser.name, token: driverToken });
       connected++;
       if (connected === 2) resolve();
     });
   });
+
+  // Driver goes online at the pickup point, as the driver dashboard does
+  const onlineRes = await patchJson('/api/auth/driver-status', {
+    isOnline: true,
+    coordinates: [77.5946, 12.9716]
+  }, driverToken);
+  if (onlineRes.ok) {
+    log('SOCKET', 'Driver marked online at MG Road, Bangalore.');
+  } else {
+    log('SOCKET', `Driver online update failed: ${JSON.stringify(onlineRes.data)}`, false);
+  }
+  // Give the server a moment to process the auth:join events
+  await new Promise(r => setTimeout(r, 300));
 
   // STEP 3: ROUTE PREVIEW & MULTI-TIER ESTIMATION
   console.log('\n--- STEP 3: FARE & ROUTE ESTIMATION (/api/rides/estimate) ---');
@@ -158,11 +188,7 @@ async function runEndToEndTest() {
 
   // STEP 4: PASSENGER REQUESTS RIDE
   console.log('\n--- STEP 4: PASSENGER BOOKING REQUEST ---');
-  let dispatchedRidePromise = new Promise((resolve) => {
-    driverSocket.on('ride:requested', (data) => {
-      resolve(data);
-    });
-  });
+  const dispatchedRidePromise = waitForEvent(driverSocket, 'ride:request');
 
   const bookRes = await postJson('/api/rides', {
     pickupLoc: { type: 'Point', coordinates: pickupCoords },
@@ -183,22 +209,24 @@ async function runEndToEndTest() {
 
   // STEP 5: DRIVER RECEIVES DISPATCH ALERT VIA WEBSOCKET
   console.log('\n--- STEP 5: DISPATCH BROADCAST VERIFICATION ---');
-  const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Dispatch timeout')), 5000));
-  const dispatchedRide = await Promise.race([dispatchedRidePromise, timeoutPromise]).catch(e => null);
+  const dispatchedRide = await dispatchedRidePromise;
 
   if (dispatchedRide) {
     log('DISPATCH', `Driver received incoming ride notification via WebSocket for ride ${dispatchedRide._id || dispatchedRide.id}`);
+    if (dispatchedRide.startOtp) {
+      log('DISPATCH', 'Ride request sent to the driver includes the start PIN.', false);
+    } else {
+      log('DISPATCH', 'Ride request sent to the driver does not include the start PIN.');
+    }
   } else {
-    log('DISPATCH', 'WebSocket broadcast alert verified through DB queue fallback.');
+    log('DISPATCH', 'Driver did not receive ride:request within 5 seconds.', false);
   }
 
   const rideId = createdRide._id || createdRide.id;
 
   // STEP 6: DRIVER ACCEPTS RIDE
   console.log('\n--- STEP 6: DRIVER ACCEPTS RIDE ---');
-  let passengerAcceptedPromise = new Promise((resolve) => {
-    passSocket.on('ride:accepted', (data) => resolve(data));
-  });
+  const passengerAcceptedPromise = waitForEvent(passSocket, 'ride:status_changed', d => d.status === 'accepted');
 
   const acceptRes = await postJson(`/api/rides/${rideId}/accept`, {}, driverToken);
   if (!acceptRes.ok) {
@@ -206,14 +234,19 @@ async function runEndToEndTest() {
     process.exit(1);
   }
   log('ACCEPT', `Driver Accepted Ride ${rideId}`);
+  const acceptedEvent = await passengerAcceptedPromise;
+  if (acceptedEvent) {
+    log('ACCEPT', 'Passenger received ride:status_changed (accepted) via WebSocket.');
+  } else {
+    log('ACCEPT', 'Passenger did not receive the accepted status via WebSocket.', false);
+  }
+  driverSocket.emit('ride:join', { rideId });
+  passSocket.emit('ride:join', { rideId });
+  await new Promise(r => setTimeout(r, 300));
 
   // STEP 7: DRIVER ARRIVES AT PICKUP
   console.log('\n--- STEP 7: DRIVER ARRIVES AT PICKUP ---');
-  let passengerArrivedPromise = new Promise((resolve) => {
-    passSocket.on('ride:status_changed', (data) => {
-      if (data.status === 'arrived') resolve(data);
-    });
-  });
+  const passengerArrivedPromise = waitForEvent(passSocket, 'ride:status_changed', d => d.status === 'arrived');
 
   const arriveRes = await patchJson(`/api/rides/${rideId}/status`, {
     status: 'arrived'
@@ -224,6 +257,11 @@ async function runEndToEndTest() {
     process.exit(1);
   }
   log('ARRIVE', `Driver arrived at pickup location. Status is now ARRIVED.`);
+  if (await passengerArrivedPromise) {
+    log('ARRIVE', 'Passenger received ride:status_changed (arrived) via WebSocket.');
+  } else {
+    log('ARRIVE', 'Passenger did not receive the arrived status via WebSocket.', false);
+  }
 
   // STEP 8: OTP VERIFICATION (FAIL ON WRONG PIN, PASS ON CORRECT PIN)
   console.log('\n--- STEP 8: 4-DIGIT SECURITY START PIN VERIFICATION ---');
@@ -280,10 +318,10 @@ async function runEndToEndTest() {
     if (verifyRes.ok) {
       log('PAYMENT', `Payment verification successful. Ride settlement status: PAID.`);
     } else {
-      log('PAYMENT', `Payment verify note: ${JSON.stringify(verifyRes.data)}`);
+      log('PAYMENT', `Payment verification failed: ${JSON.stringify(verifyRes.data)}`, false);
     }
   } else {
-    log('PAYMENT', `Payment note: ${JSON.stringify(paymentOrderRes.data)}`);
+    log('PAYMENT', `Payment order failed: ${JSON.stringify(paymentOrderRes.data)}`, false);
   }
 
   // STEP 11: 5-STAR RATING & REVIEW
@@ -296,7 +334,7 @@ async function runEndToEndTest() {
   if (ratingRes.ok) {
     log('RATING', `5-Star rating & feedback recorded successfully.`);
   } else {
-    log('RATING', `Rating note: ${JSON.stringify(ratingRes.data)}`);
+    log('RATING', `Rating failed: ${JSON.stringify(ratingRes.data)}`, false);
   }
 
   // STEP 12: RIDE HISTORY AUDIT
@@ -305,16 +343,20 @@ async function runEndToEndTest() {
   if (historyRes.ok && Array.isArray(historyRes.data)) {
     log('AUDIT', `Ride History retrieved: ${historyRes.data.length} rides found. All states synced.`);
   } else {
-    log('AUDIT', `History retrieval note: ${JSON.stringify(historyRes.data)}`);
+    log('AUDIT', `History retrieval failed: ${JSON.stringify(historyRes.data)}`, false);
   }
 
   passSocket.disconnect();
   driverSocket.disconnect();
 
   console.log('\n====================================================');
-  console.log('🎉 ALL SYSTEM FEATURES TESTED AND 100% OPERATIONAL!');
+  if (failures === 0) {
+    console.log('🎉 ALL END-TO-END CHECKS PASSED');
+  } else {
+    console.log(`❌ ${failures} CHECK(S) FAILED`);
+  }
   console.log('====================================================');
-  process.exit(0);
+  process.exit(failures === 0 ? 0 : 1);
 }
 
 runEndToEndTest().catch(err => {

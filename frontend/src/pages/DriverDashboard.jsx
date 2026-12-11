@@ -35,6 +35,8 @@ export default function DriverDashboard() {
   const [availableTime, setAvailableTime] = useState(driverProfile?.backhaulCommitment?.availableTime || 'Tonight ~11:00 PM');
   const [approxFairFare, setApproxFairFare] = useState(driverProfile?.backhaulCommitment?.approxFairFare || 350);
   const [savingBackhaul, setSavingBackhaul] = useState(false);
+  // A passenger locked this driver's return commitment (already accepted; nothing to accept)
+  const [lockedReturnNotice, setLockedReturnNotice] = useState(null);
 
   // Sync state with local profile
   useEffect(() => {
@@ -56,11 +58,19 @@ export default function DriverDashboard() {
     if (!socket) return;
 
     // Join driver channel
-    socket.emit('auth:join', { userId: user.id, role: 'driver', name: user.name });
+    socket.emit('auth:join', { userId: user.id, role: 'driver', name: user.name, token });
 
     // 1. Listen for incoming ride request broadcasts from Passenger within 3km
     socket.on('ride:request', (data) => {
       console.log('🚗 Ride request broadcast received:', data);
+
+      // Locked return rides are pre-accepted, so show a notice instead of an accept prompt
+      if (data && data.isReturnLocked) {
+        setLockedReturnNotice(data);
+        setBackhaulActive(false);
+        return;
+      }
+
       if (activeRide || !isOnline) return; // Ignore if busy or offline
 
       // Show popup alert with 15 sec countdown
@@ -265,7 +275,7 @@ export default function DriverDashboard() {
   const handleUpdateStatus = async (nextStatus) => {
     if (!activeRide) return;
 
-    if (nextStatus === 'started' && activeRide.startOtp && !enteredOtp) {
+    if (nextStatus === 'started' && (activeRide.startOtp || activeRide.requiresPin) && !enteredOtp) {
       alert('Please ask the passenger for the 4-digit security PIN to start the trip.');
       return;
     }
@@ -372,6 +382,18 @@ export default function DriverDashboard() {
         {!isOnline && !activeRide && (
           <div style={{ padding: '30px 10px', color: '#9ca3af', fontSize: '0.9rem', textAlign: 'center', border: '1px dashed rgba(255,255,255,0.08)', borderRadius: '12px' }}>
             📴 You are currently offline. Toggle status to Online at the top to start receiving ride requests!
+          </div>
+        )}
+
+        {/* Locked return trip notice */}
+        {lockedReturnNotice && (
+          <div className="animate-slide" style={{ padding: '12px 14px', marginBottom: '12px', borderRadius: '12px', border: '1px solid rgba(192, 132, 252, 0.4)', background: 'rgba(192, 132, 252, 0.08)', color: '#e9d5ff', fontSize: '0.85rem' }}>
+            <div style={{ fontWeight: 600, marginBottom: '4px' }}>🔒 Return trip locked by a passenger</div>
+            <div>{lockedReturnNotice.pickupAddress} → {lockedReturnNotice.dropAddress}</div>
+            <div>{lockedReturnNotice.returnScheduledTime} · ₹{lockedReturnNotice.fare}</div>
+            <button onClick={() => setLockedReturnNotice(null)} className="btn" style={{ marginTop: '8px', padding: '4px 10px', fontSize: '0.8rem' }}>
+              Dismiss
+            </button>
           </div>
         )}
 

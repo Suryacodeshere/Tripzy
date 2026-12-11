@@ -1,7 +1,25 @@
 import express from 'express';
-import { dbService, calculateDistanceKm } from '../dbService.js';
+import crypto from 'crypto';
+import { dbService, calculateDistanceKm, zoneMatches } from '../dbService.js';
 import { authenticateToken } from './auth.js';
 import { socketEmitter } from '../socket.js';
+import { rideForViewer, withoutPin, isRidePassenger, isRideDriver } from '../rideView.js';
+
+// Cryptographically random 4-digit ride-start PIN (1000-9999)
+function generateStartPin() {
+  return crypto.randomInt(1000, 10000).toString();
+}
+
+// Allowed ride progress transitions (cancellation is handled separately)
+const NEXT_STATUS = {
+  accepted: 'arrived',
+  arrived: 'started',
+  started: 'completed'
+};
+
+// Wrong-PIN attempts per ride; after MAX_PIN_ATTEMPTS a new PIN is issued to the passenger
+const MAX_PIN_ATTEMPTS = 5;
+const pinFailures = new Map();
 
 const router = express.Router();
 
@@ -166,7 +184,7 @@ router.post('/', authenticateToken, async (req, res) => {
     const { fare, carbonSavedGrams } = calculateVehicleFare(vehicleType, distanceKm, durationMin);
 
     // Generate 4-digit start OTP / PIN for safety & verification
-    const startOtp = Math.floor(1000 + Math.random() * 9000).toString();
+    const startOtp = generateStartPin();
 
     const ride = await dbService.createRide({
       passengerId: req.user.userId,
@@ -226,7 +244,7 @@ router.post('/', authenticateToken, async (req, res) => {
 router.get('/history', authenticateToken, async (req, res) => {
   try {
     const rides = await dbService.getRidesByUserId(req.user.userId, req.user.role);
-    res.json(rides);
+    res.json(rides.map(r => rideForViewer(r, req.user.userId)));
   } catch (error) {
     console.error('Fetch ride history error:', error);
     res.status(500).json({ message: 'Server error fetching ride history.' });
@@ -255,15 +273,19 @@ router.get('/:id', authenticateToken, async (req, res) => {
     if (!ride) {
       return res.status(404).json({ message: 'Ride not found.' });
     }
+
+    // Only the ride's passenger, its assigned driver or an administrator may view it
+    if (!isRidePassenger(ride, req.user.userId) && !isRideDriver(ride, req.user.userId) && req.user.role !== 'admin') {
+      return res.status(403).json({ message: 'You are not a participant in this ride.' });
+    }
     
     // Recalculate OSRM routing geometry to return to client if requested
     const pickupCoords = ride.pickupLoc.coordinates;
     const dropCoords = ride.dropLoc.coordinates;
     const { geometry } = await getRouteDetails(pickupCoords, dropCoords);
 
-    const rideObj = typeof ride.toObject === 'function' ? ride.toObject() : ride;
     res.json({
-      ...rideObj,
+      ...rideForViewer(ride, req.user.userId),
       routeGeometry: geometry
     });
   } catch (error) {
@@ -289,11 +311,11 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
       return res.status(400).json({ message: 'This ride has already been accepted or cancelled.' });
     }
 
-    // 2. Assign driver and transition status to "accepted" (atomic in real Mongoose via findOneAndUpdate)
-    const updatedRide = await dbService.updateRide(req.params.id, {
-      driverId: req.user.userId,
-      status: 'accepted'
-    });
+    // 2. Assign driver and transition status to "accepted" atomically (only if still "requested")
+    const updatedRide = await dbService.acceptRide(req.params.id, req.user.userId);
+    if (!updatedRide) {
+      return res.status(400).json({ message: 'This ride has already been accepted or cancelled.' });
+    }
 
     // 3. Mark driver profile online status
     await dbService.updateDriverProfile(req.user.userId, { isOnline: false }); // Busy during ride
@@ -303,7 +325,7 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
 
     res.json({
       message: 'Ride accepted successfully',
-      ride: updatedRide
+      ride: withoutPin(updatedRide)
     });
   } catch (error) {
     console.error('Accept ride error:', error);
@@ -341,12 +363,28 @@ router.patch('/:id/status', authenticateToken, async (req, res) => {
       return res.status(403).json({ message: 'Only the assigned driver can update progress.' });
     }
 
+    // Enforce the lifecycle order: accepted -> arrived -> started -> completed
+    if (['arrived', 'started', 'completed'].includes(status) && NEXT_STATUS[ride.status] !== status) {
+      return res.status(400).json({ message: `Cannot change ride from ${ride.status} to ${status}.` });
+    }
+
     // Safety OTP verification before starting trip
     if (status === 'started' && ride.startOtp) {
       const providedOtp = (req.body.otp || req.body.startOtp || '').toString().trim();
       if (!providedOtp || providedOtp !== ride.startOtp.toString().trim()) {
+        const rideKey = ride._id.toString();
+        const failures = (pinFailures.get(rideKey) || 0) + 1;
+        if (failures >= MAX_PIN_ATTEMPTS) {
+          // Too many wrong PINs: issue a fresh PIN to the passenger and reset the counter
+          pinFailures.delete(rideKey);
+          const refreshed = await dbService.updateRide(ride._id, { startOtp: generateStartPin() });
+          socketEmitter.emitRideStatusUpdate(refreshed._id, refreshed.status, refreshed);
+          return res.status(429).json({ message: 'Too many incorrect PINs. A new PIN has been sent to the passenger.' });
+        }
+        pinFailures.set(rideKey, failures);
         return res.status(400).json({ message: 'Invalid or missing 4-digit Security PIN. Please ask the passenger for their PIN.' });
       }
+      pinFailures.delete(ride._id.toString());
     }
 
     const updateFields = { status };
@@ -369,7 +407,7 @@ router.patch('/:id/status', authenticateToken, async (req, res) => {
 
     res.json({
       message: `Ride status updated to ${status}`,
-      ride: updatedRide
+      ride: rideForViewer(updatedRide, req.user.userId)
     });
   } catch (error) {
     console.error('Update ride status error:', error);
@@ -395,8 +433,12 @@ router.post('/:id/rating', authenticateToken, async (req, res) => {
       return res.status(400).json({ message: 'Can only rate completed rides.' });
     }
 
-    const isDriver = req.user.role === 'driver';
-    const isPassenger = req.user.role === 'passenger';
+    // Only the ride's own passenger and driver may rate it
+    const isDriver = req.user.role === 'driver' && isRideDriver(ride, req.user.userId);
+    const isPassenger = req.user.role === 'passenger' && isRidePassenger(ride, req.user.userId);
+    if (!isDriver && !isPassenger) {
+      return res.status(403).json({ message: 'You are not a participant in this ride.' });
+    }
 
     let updatedRide;
 
@@ -433,7 +475,7 @@ router.post('/:id/rating', authenticateToken, async (req, res) => {
 
     res.json({
       message: 'Rating submitted successfully',
-      ride: updatedRide
+      ride: rideForViewer(updatedRide, req.user.userId)
     });
   } catch (error) {
     console.error('Submit rating error:', error);
@@ -569,6 +611,10 @@ router.get('/geocode/search', async (req, res) => {
   if (hasUserCoords) {
     formattedResponse = formattedResponse.filter(r => r.dist !== null && r.dist <= 75);
     formattedResponse.sort((a, b) => a.dist - b.dist);
+  } else {
+    // Same rule as the Photon and Nominatim branches: without the user's position no
+    // distance filter can be applied, so no results are returned
+    formattedResponse = [];
   }
 
   return res.json(formattedResponse.slice(0, 6));
@@ -704,39 +750,63 @@ router.post('/return-lock/check', async (req, res) => {
 // POST /api/rides/return-lock/book (Lock the forward contract return ride)
 router.post('/return-lock/book', authenticateToken, async (req, res) => {
   const {
-    outboundRideId,
     returnPickupLoc,
     returnPickupAddress,
     returnDropLoc,
     returnDropAddress,
     driverId,
-    returnScheduledTime,
-    lockedFare
+    returnScheduledTime
   } = req.body;
 
-  if (!returnPickupLoc || !returnDropLoc || !driverId) {
+  if (req.user.role !== 'passenger') {
+    return res.status(403).json({ message: 'Only passengers can lock a return trip.' });
+  }
+
+  if (!returnPickupLoc || !returnPickupLoc.coordinates || !returnDropLoc || !returnDropLoc.coordinates || !driverId) {
     return res.status(400).json({ message: 'Return pickup, drop location and committed driver are required.' });
   }
 
   try {
+    // The named driver must hold an active commitment for this return pickup zone
+    const profile = await dbService.getDriverProfileByUserId(driverId);
+    const rawCommitment = profile && profile.backhaulCommitment;
+    const commitment = rawCommitment && typeof rawCommitment.toObject === 'function' ? rawCommitment.toObject() : rawCommitment;
+    if (!commitment || !commitment.isActive) {
+      return res.status(400).json({ message: 'The selected driver has no active return commitment.' });
+    }
+    if (!zoneMatches(commitment.sourceZone, returnPickupAddress)) {
+      return res.status(400).json({ message: 'The driver\'s return commitment does not cover this pickup area.' });
+    }
+
+    // Use the real route and the driver's own vehicle; the fare is the driver's committed fare
+    const { distanceKm, durationMin } = await getRouteDetails(returnPickupLoc.coordinates, returnDropLoc.coordinates);
+    const vehicleType = VEHICLE_CONFIGS[profile.vehicleType] ? profile.vehicleType : 'sedan';
+    const { carbonSavedGrams } = calculateVehicleFare(vehicleType, distanceKm, durationMin);
+    const lockedFare = Number(commitment.approxFairFare);
+
     const returnRide = await dbService.createRide({
       passengerId: req.user.userId,
       driverId: driverId,
-      pickupLoc: returnPickupLoc,
+      pickupLoc: { type: 'Point', coordinates: returnPickupLoc.coordinates },
       pickupAddress: returnPickupAddress,
-      dropLoc: returnDropLoc,
+      dropLoc: { type: 'Point', coordinates: returnDropLoc.coordinates },
       dropAddress: returnDropAddress,
-      distanceKm: 12.0,
-      durationMin: 25,
+      distanceKm,
+      durationMin,
       fare: lockedFare,
-      vehicleType: 'sedan',
+      vehicleType,
       status: 'accepted', // Pre-accepted by bilateral contract
       isReturnLocked: true,
-      returnScheduledTime: returnScheduledTime || 'Tonight ~11:00 PM',
+      returnScheduledTime: returnScheduledTime || commitment.availableTime,
       returnDriverId: driverId,
       returnLockFare: lockedFare,
-      startOtp: Math.floor(1000 + Math.random() * 9000).toString(),
-      carbonSavedGrams: 350
+      startOtp: generateStartPin(),
+      carbonSavedGrams
+    });
+
+    // The commitment is used up, so it cannot be booked by a second passenger
+    await dbService.updateDriverProfile(driverId, {
+      backhaulCommitment: { ...commitment, isActive: false }
     });
 
     // Notify driver of locked forward booking via socket
