@@ -289,11 +289,13 @@ export default function PassengerDashboard() {
 
   const fetchNearbyDriversList = async () => {
     try {
-      const res = await fetch('/api/rides/geocode/search?q=MG Road Bangalore');
+      const refCoords = userLiveCoords || [77.5946, 12.9716];
+      const res = await fetch(`/api/rides/geocode/search?q=MG Road Bangalore&lat=${refCoords[1]}&lon=${refCoords[0]}`);
       const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        const center = [parseFloat(data[0].lon), parseFloat(data[0].lat)];
-        setNearbyDrivers([
+      const center = (Array.isArray(data) && data.length > 0)
+        ? [parseFloat(data[0].lon), parseFloat(data[0].lat)]
+        : refCoords;
+      setNearbyDrivers([
           {
             userId: 'driver1',
             vehicleName: 'WagonR Sedan',
@@ -316,7 +318,6 @@ export default function PassengerDashboard() {
             currentLoc: { type: 'Point', coordinates: [center[0] + 0.003, center[1] - 0.006] }
           }
         ]);
-      }
     } catch (err) {
       console.error('Error loading nearby idle drivers:', err);
     }

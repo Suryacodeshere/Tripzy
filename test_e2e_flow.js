@@ -1,4 +1,18 @@
 import { io } from './frontend/node_modules/socket.io-client/build/esm/index.js';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+
+function readRazorpaySecret() {
+  if (process.env.RAZORPAY_KEY_SECRET) return process.env.RAZORPAY_KEY_SECRET.trim();
+  try {
+    const envText = fs.readFileSync(path.join(process.cwd(), 'backend', '.env'), 'utf8');
+    const match = envText.match(/^RAZORPAY_KEY_SECRET=(.*)$/m);
+    return match ? match[1].trim().replace(/^["']|["']$/g, '') : '';
+  } catch {
+    return '';
+  }
+}
 
 const BACKEND_URL = 'http://localhost:5000';
 
@@ -306,14 +320,42 @@ async function runEndToEndTest() {
   const paymentOrderRes = await postJson(`/api/payments/${rideId}/create-order`, {}, passengerToken);
 
   if (paymentOrderRes.ok) {
-    log('PAYMENT', `Payment order generated (Order ID: ${paymentOrderRes.data.orderId || 'MOCK_ORDER'}, Amount: ₹${createdRide.fare})`);
+    const orderId = paymentOrderRes.data.orderId || 'MOCK_ORDER';
+    log('PAYMENT', `Payment order generated (Order ID: ${orderId}, Amount: ₹${createdRide.fare}, isMock: ${!!paymentOrderRes.data.isMock})`);
 
-    // Verify / Complete Payment
-    const verifyRes = await postJson(`/api/payments/${rideId}/verify-payment`, {
-      isMockPayment: true,
-      razorpay_payment_id: 'pay_simulated_' + Date.now(),
-      razorpay_order_id: paymentOrderRes.data.orderId || 'MOCK_ORDER'
-    }, passengerToken);
+    let verifyPayload;
+    if (paymentOrderRes.data.isMock) {
+      verifyPayload = {
+        isMockPayment: true,
+        razorpay_payment_id: 'pay_simulated_' + Date.now(),
+        razorpay_order_id: orderId
+      };
+    } else {
+      // Confirm mock bypass is rejected when live Razorpay keys are active
+      const blockedMock = await postJson(`/api/payments/${rideId}/verify-payment`, {
+        isMockPayment: true,
+        razorpay_payment_id: 'pay_blocked_' + Date.now(),
+        razorpay_order_id: orderId
+      }, passengerToken);
+      if (blockedMock.status === 400) {
+        log('PAYMENT', 'Confirmed simulated mock payment bypass blocked when Razorpay is configured (400).');
+      } else {
+        log('PAYMENT', `Expected mock bypass block (400), got ${blockedMock.status}`, false);
+      }
+
+      const secret = readRazorpaySecret();
+      const paymentId = 'pay_test_' + Date.now();
+      const signature = secret
+        ? crypto.createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex')
+        : '';
+      verifyPayload = {
+        razorpay_payment_id: paymentId,
+        razorpay_order_id: orderId,
+        razorpay_signature: signature
+      };
+    }
+
+    const verifyRes = await postJson(`/api/payments/${rideId}/verify-payment`, verifyPayload, passengerToken);
 
     if (verifyRes.ok) {
       log('PAYMENT', `Payment verification successful. Ride settlement status: PAID.`);
